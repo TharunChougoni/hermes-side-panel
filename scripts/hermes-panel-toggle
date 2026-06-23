@@ -1,0 +1,152 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+APP_DIR="${HERMES_PANEL_DIR:-$HOME/Projects/hermes-side-panel}"
+TITLE='Hermes Panel'
+
+uid="$(id -u)"
+export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$uid}"
+STATE_DIR="$XDG_RUNTIME_DIR"
+STATE_FILE="$STATE_DIR/hermes-side-panel-state"
+FOLLOW_MOUSE_STATE="$STATE_DIR/hermes-side-panel-follow-mouse"
+
+export XDG_CURRENT_DESKTOP="${XDG_CURRENT_DESKTOP:-Hyprland}"
+export DESKTOP_SESSION="${DESKTOP_SESSION:-Hyprland}"
+export GDK_BACKEND="${GDK_BACKEND:-x11}"
+export WEBKIT_DISABLE_DMABUF_RENDERER="${WEBKIT_DISABLE_DMABUF_RENDERER:-1}"
+export WEBKIT_DISABLE_COMPOSITING_MODE="${WEBKIT_DISABLE_COMPOSITING_MODE:-1}"
+
+if [[ -z "${WAYLAND_DISPLAY:-}" ]] || [[ ! -S "$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY" ]]; then
+  WAYLAND_DISPLAY="$(basename "$(find "$XDG_RUNTIME_DIR" -maxdepth 1 -type s -name 'wayland-*' | sort | head -1)")"
+  export WAYLAND_DISPLAY
+fi
+
+if [[ "$GDK_BACKEND" == "x11" ]]; then
+  xwayland_display="$(pgrep -af 'Xwayland :' | sed -n 's/.*Xwayland \(:[0-9][0-9]*\).*/\1/p' | head -1)"
+  DISPLAY="${xwayland_display:-${DISPLAY:-:1}}"
+  export DISPLAY
+fi
+
+if [[ -z "${HYPRLAND_INSTANCE_SIGNATURE:-}" ]]; then
+  HYPRLAND_INSTANCE_SIGNATURE="$(find "$XDG_RUNTIME_DIR/hypr" -mindepth 1 -maxdepth 1 -type d -printf '%f\n' | head -1 || true)"
+  export HYPRLAND_INSTANCE_SIGNATURE
+fi
+
+panel_addr() {
+  hyprctl clients -j | jq -r '.[] | select(.title == "Hermes Panel" or .class == "Hermes-side-panel" or .class == "hermes-side-panel") | .address' | head -1
+}
+
+restore_hover_focus_if_needed() {
+  # Older versions of this script temporarily changed follow_mouse. Put it back once.
+  if [[ -f "$FOLLOW_MOUSE_STATE" ]]; then
+    previous="$(cat "$FOLLOW_MOUSE_STATE" 2>/dev/null || printf '1')"
+    rm -f "$FOLLOW_MOUSE_STATE"
+    hyprctl keyword input:follow_mouse "$previous" >/dev/null 2>&1 || true
+  fi
+}
+
+geom() {
+  local panel_width="${HERMES_PANEL_WIDTH:-560}"
+  hyprctl monitors -j | jq -r --argjson w "$panel_width" --arg top_override "${HERMES_PANEL_TOP:-}" '
+    (.[] | select(.focused)) as $m |
+    (if ($top_override | length) > 0 then ($top_override | tonumber) else (($m.reserved[1] // 40) | tonumber) end) as $top |
+    [($m.x|floor), (($m.x - $w - 12)|floor), (($m.y + $top)|floor), ($w|floor), (($m.height - $top)|floor)] | @tsv
+  '
+}
+
+apply_geom() {
+  local addr="$1"
+  local x="$2"
+  local y="$3"
+  local w="$4"
+  local h="$5"
+  hyprctl dispatch setfloating "address:$addr" >/dev/null 2>&1 || true
+  hyprctl dispatch resizewindowpixel "exact $w $h,address:$addr" >/dev/null 2>&1 || true
+  hyprctl dispatch movewindowpixel "exact $x $y,address:$addr" >/dev/null 2>&1 || true
+}
+
+is_pinned() {
+  local addr="$1"
+  hyprctl clients -j | jq -r --arg addr "$addr" '.[] | select(.address == $addr) | .pinned' | head -1
+}
+
+ensure_pinned() {
+  local addr="$1"
+  if [[ "$(is_pinned "$addr")" != "true" ]]; then
+    hyprctl dispatch pin "address:$addr" >/dev/null 2>&1 || true
+  fi
+}
+
+ensure_unpinned() {
+  local addr="$1"
+  if [[ "$(is_pinned "$addr")" == "true" ]]; then
+    hyprctl dispatch pin "address:$addr" >/dev/null 2>&1 || true
+  fi
+}
+
+active_workspace_id() {
+  hyprctl activeworkspace -j | jq -r '.id // 1'
+}
+
+show_panel() {
+  local addr="$1"
+  local ws
+  ws="$(active_workspace_id)"
+  IFS=$'\t' read -r visible_x hidden_x visible_y width height < <(geom)
+  # If it was hidden/off on another workspace, bring it here first, then pin it.
+  ensure_unpinned "$addr"
+  hyprctl dispatch setfloating "address:$addr" >/dev/null 2>&1 || true
+  hyprctl dispatch movetoworkspacesilent "$ws,address:$addr" >/dev/null 2>&1 || true
+  ensure_pinned "$addr"
+  # Do not focuswindow: it warps the pointer left on this setup.
+  apply_geom "$addr" "$visible_x" "$visible_y" "$width" "$height"
+  printf 'on\n' >"$STATE_FILE"
+}
+
+hide_panel() {
+  local addr="$1"
+  IFS=$'\t' read -r visible_x hidden_x visible_y width height < <(geom)
+  # Hidden pinned windows get clamped/dragged visible during workspace switches on this setup.
+  # So OFF = unpinned + parked left; ON = pinned + visible.
+  ensure_unpinned "$addr"
+  apply_geom "$addr" "$hidden_x" "$visible_y" "$width" "$height"
+  printf 'off\n' >"$STATE_FILE"
+}
+
+restore_hover_focus_if_needed
+addr="$(panel_addr)"
+
+if [[ -n "$addr" ]]; then
+  current_state="$(cat "$STATE_FILE" 2>/dev/null || printf 'off')"
+  if [[ "$current_state" == "on" ]]; then
+    hide_panel "$addr"
+  else
+    show_panel "$addr"
+  fi
+  exit 0
+fi
+
+cd "$APP_DIR"
+if [[ ! -d node_modules ]]; then
+  notify-send "Hermes Panel" "Installing npm dependencies…" || true
+  npm install
+fi
+
+BIN="$APP_DIR/src-tauri/target/release/hermes-side-panel"
+if [[ ! -x "$BIN" ]]; then
+  notify-send "Hermes Panel" "Building Tauri binary once…" || true
+  npm run tauri -- build
+fi
+
+setsid "$BIN" >/tmp/hermes-side-panel.log 2>&1 &
+
+for _ in {1..40}; do
+  sleep 0.1
+  addr="$(panel_addr)"
+  if [[ -n "$addr" ]]; then
+    show_panel "$addr"
+    exit 0
+  fi
+done
+
+notify-send "Hermes Panel" "Launched, but window was not found" || true
